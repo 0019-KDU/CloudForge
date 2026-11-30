@@ -1,0 +1,109 @@
+# Production container images. Called by ci.yml only (never triggered on its own); ci.yml decides
+# which components to build and the result feeds the ci-required gate.
+# Details: docs/ci-cd/CI-ARCHITECTURE.md#4a-production-images
+#
+# Builds each component's production image (Dockerfile in backend/ or frontend/), scans the built
+# image, and starts it in a smoke test. Nothing is pushed: images stay on the runner and, for pushes
+# to main, become a downloadable artifact that deploy.yml pushes to ECR (build once, never rebuild).
+#
+#   build  - BuildKit with a GitHub Actions layer cache; OCI labels carry the commit
+#   SBOM   - CycloneDX inventory of everything in the image, kept as an artifact
+#   scan   - Trivy on the image itself: OS packages and bundled libraries (what the repository
+#            scan can't see) plus secrets baked into layers. Same gate as the repository scan.
+#   smoke  - .github/scripts/smoke-test-<component>-image.sh: read-only, no capabilities, non-root
+
+name: Images
+
+on:
+  workflow_call:
+    inputs:
+      components:
+        description: JSON list of the components to build, e.g. ["backend","frontend"]
+        type: string
+        required: true
+
+permissions: {}
+
+env:
+  # Official image pinned by digest; keep in sync with _security.yml and security-scheduled.yml
+  # (docs/ci-cd/CI-ARCHITECTURE.md#6-action-and-image-pinning).
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
+
+jobs:
+  image:
+    name: ${{ matrix.component }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        component: ${{ fromJSON(inputs.components) }}
+    env:
+      IMAGE: cloudforge-${{ matrix.component }}:ci-${{ github.sha }}
+      # The step summary is enough; don't add a build-record artifact to every run.
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.component }}
+          push: false
+          load: true
+          tags: ${{ env.IMAGE }}
+          build-args: |
+            VERSION=ci-${{ github.sha }}
+            REVISION=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          # Provenance is signed when deploy.yml pushes the image; a loaded local image can't carry it.
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=image-${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.component }}
+
+      - name: Export image
+        run: |
+          docker save -o "$RUNNER_TEMP/image.tar" "$IMAGE"
+          docker image inspect "$IMAGE" --format 'Image {{.Id}}, {{.Size}} bytes, user {{.Config.User}}'
+
+      - name: Generate SBOM (CycloneDX)
+        run: |
+          docker run --rm -v "$RUNNER_TEMP:/work" "$TRIVY_IMAGE" \
+            image --input /work/image.tar --format cyclonedx --output /work/sbom.cdx.json --no-progress
+
+      - name: Scan image (Trivy)
+        run: |
+          docker run --rm -v "$RUNNER_TEMP:/work:ro" -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo "$TRIVY_IMAGE" \
+            image --input /work/image.tar --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed \
+            --ignorefile .trivyignore.yaml --exit-code 1 --no-progress --format table
+
+      - name: Smoke test
+        env:
+          COMPONENT: ${{ matrix.component }}
+        run: .github/scripts/smoke-test-"$COMPONENT"-image.sh "$IMAGE"
+
+      - name: Upload SBOM
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.component }}-image-sbom-${{ github.sha }}
+          path: ${{ runner.temp }}/sbom.cdx.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload image
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.component }}-image-${{ github.sha }}
+          path: ${{ runner.temp }}/image.tar
+          if-no-files-found: error
+          retention-days: 7

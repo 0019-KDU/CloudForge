@@ -1,0 +1,67 @@
+# Java 21, Maven's HTTP retry settings and the shared Maven cache, for every job that runs ./mvnw.
+# Used by: _backend.yml, _security.yml (trivy) and security-scheduled.yml (dependencies-full).
+#
+# This action only RESTORES the cache. The _backend.yml job is the only one that saves it,
+# because `./mvnw verify` downloads every plugin and test dependency, while the other jobs only
+# resolve runtime dependencies. If those jobs saved too, the faster one would save an incomplete
+# cache first (cache entries can't be overwritten), and every backend run would download all
+# plugins from Maven Central again, which answers HTTP 429. See docs/ci-cd/CI-ARCHITECTURE.md.
+#
+# The saving job uses the `cache-key` and `cache-hit` outputs:
+#
+#   - uses: ./.github/actions/setup-backend
+#     id: setup
+#   - run: ./mvnw verify
+#   - if: ${{ !cancelled() && steps.setup.outputs.cache-hit != 'true' }}
+#     uses: actions/cache/save@<sha>
+#     with:
+#       path: ${{ steps.setup.outputs.cache-paths }}
+#       key: ${{ steps.setup.outputs.cache-key }}
+
+name: Set up backend build
+description: Install Temurin JDK 21, set Maven's retry settings and restore the Maven repository and wrapper cache.
+
+outputs:
+  cache-hit:
+    description: "'true' when the exact cache key was restored (nothing new to save)."
+    value: ${{ steps.maven-cache.outputs.cache-hit }}
+  cache-key:
+    description: The exact cache key for this pom.xml and Maven wrapper version.
+    value: ${{ steps.maven-cache.outputs.cache-primary-key }}
+  cache-paths:
+    description: The cached directories, newline-separated (pass to actions/cache/save).
+    value: |
+      ~/.m2/repository
+      ~/.m2/wrapper
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+      with:
+        distribution: temurin
+        java-version: "21"
+
+    # Maven Central rate-limits shared runner addresses (HTTP 429). Maven Resolver already retries
+    # 429, but by default only 3 times within 30 s. Retry 6 times with linearly growing waits (10 s,
+    # 20 s … 60 s; 3.5 minutes in total) so a rate-limit window passes. Every later ./mvnw call in
+    # the job reads MAVEN_ARGS (Maven ≥ 3.9).
+    - name: Maven retry settings
+      shell: bash
+      run: |
+        echo "MAVEN_ARGS=-Daether.transport.http.retryHandler.count=6 -Daether.transport.http.retryHandler.interval=10000" >> "$GITHUB_ENV"
+
+    - name: Restore Maven cache
+      id: maven-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.m2/repository
+          ~/.m2/wrapper
+        key: maven-${{ runner.os }}-${{ hashFiles('backend/pom.xml', 'backend/.mvn/wrapper/maven-wrapper.properties') }}
+        # After a pom.xml change, start from the previous cache: only new artifacts are downloaded.
+        # The setup-java-* key bootstraps from the caches setup-java saved before this action
+        # existed; remove that line once maven-* entries exist (unused caches expire after 7 days).
+        restore-keys: |
+          maven-${{ runner.os }}-
+          setup-java-${{ runner.os }}-x64-maven-

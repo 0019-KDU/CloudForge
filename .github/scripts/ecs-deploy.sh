@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Deploy one commit's images to a CloudForge ECS environment.
 #
-#   .github/scripts/ecs-deploy.sh <environment> <commit-sha> [<image-artifact-dir>]
+#   .github/scripts/ecs-deploy.sh <environment> <commit-sha>
 #
-# With an artifact directory (the staging deployment from CI), the images CI built and tested are
-# loaded from their `docker save` tars and pushed to ECR first: build once, never rebuild. Without
-# one (promotion to production, rollback), the images must already be in ECR.
+# The images must already be in ECR (pushed by ecr-push-images.sh in the staging deployment, and
+# checked by verify-image-provenance.sh before this script runs).
 #
 # For each service, backend first (so a new frontend never calls an older API):
 #   1. take the service's latest task definition (Terraform owns everything except the image)
@@ -17,9 +16,8 @@
 # Needs AWS credentials (the GitHub OIDC deploy role) and AWS_REGION.
 set -euo pipefail
 
-environment="${1:?usage: $0 <environment> <commit-sha> [<image-artifact-dir>]}"
-tag="${2:?usage: $0 <environment> <commit-sha> [<image-artifact-dir>]}"
-artifact_dir="${3:-}"
+environment="${1:?usage: $0 <environment> <commit-sha>}"
+tag="${2:?usage: $0 <environment> <commit-sha>}"
 
 # Inputs arrive from workflow_dispatch: validate before they reach any command.
 [[ "$environment" =~ ^[a-z][a-z0-9-]{1,20}$ ]] || { echo "::error::Invalid environment: $environment"; exit 1; }
@@ -38,21 +36,6 @@ image_in_ecr() {
 }
 
 # ---- 1. images ---------------------------------------------------------------------------------
-if [[ -n "$artifact_dir" ]]; then
-  aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
-  for component in "${components[@]}"; do
-    if image_in_ecr "$component"; then
-      echo "cloudforge-$component:$tag is already in ECR (re-run); tags are immutable, not pushing again."
-      continue
-    fi
-    tar="$artifact_dir/$component-image-$tag/image.tar"
-    [[ -f "$tar" ]] || { echo "::error::Missing image artifact $tar"; exit 1; }
-    docker load -i "$tar"
-    docker tag "cloudforge-$component:ci-$tag" "$registry/cloudforge-$component:$tag"
-    docker push "$registry/cloudforge-$component:$tag"
-  done
-fi
-
 # Promotion and rollback deploy only images that went through CI and staging.
 for component in "${components[@]}"; do
   image_in_ecr "$component" || {

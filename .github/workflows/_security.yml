@@ -1,0 +1,122 @@
+# Repository security checks on every pull request and push to main. Called by ci.yml only (never
+# triggered on its own); its result feeds the ci-required gate.
+# Details: docs/ci-cd/CI-ARCHITECTURE.md#5-security-scanning
+#
+#   secrets            Gitleaks on the commits this PR (or push) adds
+#   dependency-review  new dependencies with known HIGH/CRITICAL vulnerabilities (pull requests only)
+#   trivy              all Maven/npm dependencies, Dockerfiles and Terraform
+#
+# Deeper scans (full history, every severity, online workflow audits) run weekly in
+# security-scheduled.yml. Code (SAST) is codeql.yml; container images are _images.yml.
+
+name: Security
+
+on:
+  workflow_call:
+
+permissions: {}
+
+env:
+  # Official images pinned by digest; keep in sync with _images.yml and security-scheduled.yml
+  # (docs/ci-cd/CI-ARCHITECTURE.md#6-action-and-image-pinning).
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
+
+jobs:
+  # Any finding blocks. Reviewed exceptions live in .gitleaks.toml.
+  secrets:
+    name: Secret scan (Gitleaks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan new commits
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            range="$PR_BASE..$PR_HEAD"
+          elif [[ "$EVENT_NAME" == "push" && -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
+            range="$PUSH_BEFORE..$PUSH_AFTER"
+          else
+            range="$PUSH_AFTER"   # manual run or first push: everything reachable from this commit
+          fi
+          expected=$(git rev-list --count "$range")
+          echo "Scanning commit range $range ($expected commits)"
+          # git in the container must trust the mounted checkout (different owner), otherwise it
+          # refuses the repository and gitleaks reports success after scanning nothing. The
+          # exception is scoped to /repo and passed through git's environment-based config.
+          set +e
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            "$GITLEAKS_IMAGE" git /repo --config /repo/.gitleaks.toml --log-opts="$range" \
+            --redact --no-banner --no-color --verbose 2>&1 | tee "$RUNNER_TEMP/gitleaks.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          if [[ "$status" -ne 0 ]]; then
+            echo "::error title=Secret detected::Gitleaks found a secret. Remove it, rotate it, and see docs/ci-cd/CI-ARCHITECTURE.md#12-investigating-failures"
+            exit "$status"
+          fi
+          # Guard against a silent pass: commits to scan but nothing scanned means the scan broke.
+          scanned=$(grep -oE '[0-9]+ commits scanned' "$RUNNER_TEMP/gitleaks.log" | grep -oE '^[0-9]+' || echo 0)
+          if (( expected > 0 && scanned == 0 )); then
+            echo "::error title=Secret scan did not run::Gitleaks scanned 0 of $expected commits"
+            exit 1
+          fi
+
+  # Blocks a PR that ADDS a dependency with a known HIGH/CRITICAL vulnerability. Existing
+  # dependencies are covered by the trivy job and the weekly scan. Skipped on pushes, which is
+  # expected: the calling job still succeeds.
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        with:
+          fail-on-severity: high
+          show-patched-versions: true
+
+  # Known vulnerabilities in pom.xml / package-lock.json, Dockerfile and Terraform misconfigurations.
+  # Blocks on fixable HIGH/CRITICAL findings that are not in the reviewed, expiring baseline
+  # (.trivyignore.yaml). Lower severities are reported by the weekly scan instead.
+  #
+  # Maven dependencies are resolved by Maven into the cached local repository first, and Trivy reads
+  # them from there (--offline-scan). Letting Trivy fetch every transitive POM from Maven Central
+  # itself fails with HTTP 429 from shared runner IPs.
+  trivy:
+    name: Vulnerability & config scan (Trivy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # JDK, Maven retry settings and the Maven cache (restore only; _backend.yml saves it).
+      - uses: ./.github/actions/setup-backend # zizmor: ignore[self-repository]
+
+      - name: Resolve Maven dependencies
+        run: .github/scripts/maven-resolve-with-retry.sh
+
+      - name: Scan repository
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -v "$HOME/.m2/repository:/root/.m2/repository:ro" \
+            -w /repo "$TRIVY_IMAGE" \
+            fs --scanners vuln,misconfig --severity HIGH,CRITICAL --ignore-unfixed --offline-scan \
+            --ignorefile .trivyignore.yaml --exit-code 1 --no-progress --format table .
