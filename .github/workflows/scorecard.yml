@@ -1,0 +1,51 @@
+# OpenSSF Scorecard: rates this repository's supply-chain security practices (pinned dependencies,
+# token permissions, branch protection, dangerous workflow patterns, signed releases …) and reports
+# each weakness as a code scanning alert (Security → Code scanning, tool "Scorecard").
+# Advisory: it never blocks a merge (the ruleset gates on CodeQL only). The score is also published
+# to the public OpenSSF API (publish_results): https://scorecard.dev/viewer/?uri=github.com/0019-KDU/CloudForge
+#
+# The scorecard-action's publishing requirements apply to this file: no top-level env or defaults,
+# no job-level env or defaults, and only approved actions in the job. Keep it minimal.
+
+name: Scorecard
+
+on:
+  schedule:
+    - cron: "29 5 * * 1" # Mondays 05:29 UTC, after the other weekly scans
+  # Re-score when branch protection or rulesets change (a Scorecard check reads them).
+  branch_protection_rule:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: scorecard
+  cancel-in-progress: false
+
+jobs:
+  analysis:
+    name: Scorecard analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      security-events: write # upload SARIF to code scanning
+      id-token: write # sign the published results (publish_results)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Scorecard
+        uses: ossf/scorecard-action@fa7117db83c52d787ae5a89f350999701505d78e # v2.5.0
+        with:
+          results_file: scorecard.sarif
+          results_format: sarif
+          publish_results: true
+
+      - name: Upload to code scanning
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          sarif_file: scorecard.sarif
+          category: scorecard

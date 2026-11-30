@@ -1,8 +1,23 @@
 # CloudForge CI: validates every pull request to main and re-validates + builds every push to main.
 # Architecture, policies and local equivalents: docs/ci-cd/CI-ARCHITECTURE.md
 #
-# Branch protection requires ONE check: "ci-required". It always runs (even when jobs are skipped)
-# and fails unless every required job either succeeded or was legitimately skipped.
+# This file is the only entry point. It decides WHAT runs (changes), calls one reusable workflow per
+# concern, and turns their results into ONE required status check, "ci-required":
+#
+#   changes ──┬─► backend    _backend.yml        build, unit + integration tests
+#             ├─► frontend   _frontend.yml       typecheck, lint, tests, build
+#             ├─► images     _images.yml         Docker build, SBOM, Trivy image scan, smoke test
+#             ├─► security   _security.yml       Gitleaks, Dependency review, Trivy repo scan
+#             └─► workflows  _workflow-lint.yml  actionlint, shellcheck, zizmor
+#                    └─► ci-required ─► deploy-staging (deploy.yml, push to main only)
+#
+# The "_" files have only a workflow_call trigger: they never run on their own, so a required check
+# can't be bypassed by them not running. Add a new check as a job in one of them (or as a new "_"
+# file called here) and list its calling job in ci-required's `needs:`.
+#
+# Every local `uses: ./…` carries `# zizmor: ignore[self-repository]`: zizmor prefers GitHub's newer
+# "$/…" form (July 2026), but actionlint 1.7.12 (the latest release) can't parse it yet. Switch all
+# of them together once actionlint supports it.
 
 name: CI
 
@@ -13,7 +28,8 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# Every job declares exactly what it needs; nothing is granted by default.
+# Every job declares exactly what it needs; nothing is granted by default. A called workflow gets at
+# most what its calling job grants.
 permissions: {}
 
 concurrency:
@@ -21,18 +37,6 @@ concurrency:
   # are never cancelled, so every merged commit gets its own validated build.
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  # Scanner images: official images pinned by digest (immutable). The tag is for humans only.
-  # Update tag and digest together; see docs/ci-cd/CI-ARCHITECTURE.md#updating-pinned-versions.
-  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
-  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
-  ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
-  ZIZMOR_IMAGE: ghcr.io/zizmorcore/zizmor:1.32.0@sha256:3014cc8f68f663935f69b3c3e0e41f5ce102b268d97db13db0f62208747f860d
-  # Maven Central rate-limits shared runner addresses (HTTP 429). Maven Resolver already retries 429,
-  # but by default only 3 times within 30 s. Retry 6 times with linearly growing waits (10 s, 20 s …
-  # 60 s; 3.5 minutes in total) so a rate-limit window passes. Read by every ./mvnw call (Maven ≥ 3.9).
-  MAVEN_ARGS: -Daether.transport.http.retryHandler.count=6 -Daether.transport.http.retryHandler.interval=10000
 
 jobs:
   # ---------------------------------------------------------------------------------------------
@@ -99,423 +103,62 @@ jobs:
           backend=false; frontend=false
           if grep -qE "^backend/|$shared" <<<"$changed"; then backend=true; fi
           if grep -qE "^frontend/|$shared" <<<"$changed"; then frontend=true; fi
-          images=$(jq -cn --argjson b "$backend" --argjson f "$frontend"             '[if $b then "backend" else empty end, if $f then "frontend" else empty end]')
+          images=$(jq -cn --argjson b "$backend" --argjson f "$frontend" \
+            '[if $b then "backend" else empty end, if $f then "frontend" else empty end]')
           echo "backend=$backend frontend=$frontend images=$images"
           { echo "backend=$backend"; echo "frontend=$frontend"; echo "images=$images"; } >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------------------------
-  # Backend: Maven wrapper, Java 21. `verify` = validate, compile, unit tests (surefire, *Test),
-  # package (Spring Boot jar), integration tests (failsafe, *IT) against a throwaway PostgreSQL
-  # started by Testcontainers. No external database is ever used.
+  # The checks, one reusable workflow per concern. Each file documents its own jobs.
   # ---------------------------------------------------------------------------------------------
   backend:
-    name: Backend (build + unit + integration tests)
+    name: Backend
     needs: changes
     if: needs.changes.outputs.backend == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
     permissions:
       contents: read
-    defaults:
-      run:
-        working-directory: backend
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+    uses: ./.github/workflows/_backend.yml # zizmor: ignore[self-repository]
 
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      # The Maven cache is saved by this job only: `verify` needs every plugin and test dependency,
-      # while the trivy job only resolves the runtime dependencies. (With setup-java's built-in cache
-      # both jobs shared one key, the faster trivy job saved first, and the incomplete cache made
-      # every backend run download all plugins from Maven Central, which answered HTTP 429.)
-      - name: Restore Maven cache
-        id: maven-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.m2/repository
-            ~/.m2/wrapper
-          key: maven-${{ runner.os }}-${{ hashFiles('backend/pom.xml', 'backend/.mvn/wrapper/maven-wrapper.properties') }}
-          # After a pom.xml change, start from the previous cache: only new artifacts are downloaded.
-          # The setup-java-* key bootstraps the first run from the caches setup-java saved before;
-          # remove that line once maven-* entries exist (caches unused for 7 days expire anyway).
-          restore-keys: |
-            maven-${{ runner.os }}-
-            setup-java-${{ runner.os }}-x64-maven-
-
-      - name: Build and test (./mvnw verify)
-        run: ./mvnw --batch-mode --no-transfer-progress verify
-
-      # Saved even when tests fail, so a red build never throws the downloads away.
-      - name: Save Maven cache
-        if: ${{ !cancelled() && steps.maven-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.m2/repository
-            ~/.m2/wrapper
-          key: maven-${{ runner.os }}-${{ hashFiles('backend/pom.xml', 'backend/.mvn/wrapper/maven-wrapper.properties') }}
-
-      - name: Upload test reports
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: backend-test-reports-${{ github.sha }}
-          path: |
-            backend/target/surefire-reports/
-            backend/target/failsafe-reports/
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Record build metadata
-        if: github.event_name == 'push'
-        env:
-          SHA: ${{ github.sha }}
-          REF: ${{ github.ref }}
-          RUN_ID: ${{ github.run_id }}
-        run: |
-          jq -n --arg sha "$SHA" --arg ref "$REF" --arg run "$RUN_ID" \
-            --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg java "$(java -version 2>&1 | head -1)" \
-            '{component:"backend", commit:$sha, ref:$ref, run_id:$run, built_at:$built, java:$java}' \
-            > target/build-info.json
-          cat target/build-info.json
-
-      - name: Upload backend jar
-        if: github.event_name == 'push'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: backend-jar-${{ github.sha }}
-          path: |
-            backend/target/*.jar
-            backend/target/build-info.json
-          if-no-files-found: error
-          retention-days: 30
-
-  # ---------------------------------------------------------------------------------------------
-  # Frontend: npm with the committed lockfile (npm ci), then the repository's own scripts.
-  # ---------------------------------------------------------------------------------------------
   frontend:
-    name: Frontend (typecheck + lint + tests + build)
+    name: Frontend
     needs: changes
     if: needs.changes.outputs.frontend == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
     permissions:
       contents: read
-    defaults:
-      run:
-        working-directory: frontend
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+    uses: ./.github/workflows/_frontend.yml # zizmor: ignore[self-repository]
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: frontend/.nvmrc
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Install dependencies (npm ci)
-        run: npm ci --no-audit --no-fund
-
-      - name: Type check
-        run: npm run typecheck
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Unit tests
-        # github-actions reporter: failing tests become annotations on the PR/commit, readable
-        # without opening the job log.
-        run: >-
-          npm run test:run -- --reporter=default --reporter=github-actions
-          --reporter=junit --outputFile.junit=reports/junit.xml
-
-      - name: Production build
-        run: npm run build
-
-      - name: Upload test report
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: frontend-test-report-${{ github.sha }}
-          path: frontend/reports/junit.xml
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Record build metadata
-        if: github.event_name == 'push'
-        env:
-          SHA: ${{ github.sha }}
-          REF: ${{ github.ref }}
-          RUN_ID: ${{ github.run_id }}
-        run: |
-          jq -n --arg sha "$SHA" --arg ref "$REF" --arg run "$RUN_ID" \
-            --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg node "$(node --version)" \
-            '{component:"frontend", commit:$sha, ref:$ref, run_id:$run, built_at:$built, node:$node}' \
-            > dist/build-info.json
-          cat dist/build-info.json
-
-      - name: Upload production bundle
-        if: github.event_name == 'push'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: frontend-dist-${{ github.sha }}
-          path: frontend/dist/
-          if-no-files-found: error
-          retention-days: 30
-
-  # ---------------------------------------------------------------------------------------------
-  # Container images: build each changed component's production image (Dockerfile in backend/ or
-  # frontend/), scan the built image, and start it in a smoke test. Nothing is pushed: images stay
-  # on the runner (and, for pushes to main, become a downloadable artifact).
-  #
-  #   build  - BuildKit with a GitHub Actions layer cache; OCI labels carry the commit
-  #   scan   - Trivy on the image itself: OS packages and bundled libraries (what the repository
-  #            scan can't see) plus secrets baked into layers. Same gate as the trivy job.
-  #   SBOM   - CycloneDX inventory of everything in the image, kept as an artifact
-  #   smoke  - .github/scripts/smoke-test-<component>-image.sh: read-only, no capabilities, non-root
-  # ---------------------------------------------------------------------------------------------
   images:
-    name: Image (${{ matrix.component }})
+    name: Image
     needs: changes
     if: needs.changes.outputs.images != '[]'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        component: ${{ fromJSON(needs.changes.outputs.images) }}
-    env:
-      IMAGE: cloudforge-${{ matrix.component }}:ci-${{ github.sha }}
-      # The step summary is enough; don't add a build-record artifact to every run.
-      DOCKER_BUILD_RECORD_UPLOAD: "false"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+    uses: ./.github/workflows/_images.yml # zizmor: ignore[self-repository]
+    with:
+      components: ${{ needs.changes.outputs.images }}
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Build image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: ${{ matrix.component }}
-          push: false
-          load: true
-          tags: ${{ env.IMAGE }}
-          build-args: |
-            VERSION=ci-${{ github.sha }}
-            REVISION=${{ github.sha }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          # Attestations belong to publishing (future CD); a loaded local image can't carry them.
-          provenance: false
-          sbom: false
-          cache-from: type=gha,scope=image-${{ matrix.component }}
-          cache-to: type=gha,mode=max,scope=image-${{ matrix.component }}
-
-      - name: Export image
-        run: |
-          docker save -o "$RUNNER_TEMP/image.tar" "$IMAGE"
-          docker image inspect "$IMAGE" --format 'Image {{.Id}}, {{.Size}} bytes, user {{.Config.User}}'
-
-      - name: Generate SBOM (CycloneDX)
-        run: |
-          docker run --rm -v "$RUNNER_TEMP:/work" "$TRIVY_IMAGE"             image --input /work/image.tar --format cyclonedx --output /work/sbom.cdx.json --no-progress
-
-      - name: Scan image (Trivy)
-        run: |
-          docker run --rm -v "$RUNNER_TEMP:/work:ro" -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo "$TRIVY_IMAGE"             image --input /work/image.tar --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed             --ignorefile .trivyignore.yaml --exit-code 1 --no-progress --format table
-
-      - name: Smoke test
-        env:
-          COMPONENT: ${{ matrix.component }}
-        run: .github/scripts/smoke-test-"$COMPONENT"-image.sh "$IMAGE"
-
-      - name: Upload SBOM
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.component }}-image-sbom-${{ github.sha }}
-          path: ${{ runner.temp }}/sbom.cdx.json
-          if-no-files-found: warn
-          retention-days: 30
-
-      - name: Upload image
-        if: github.event_name == 'push'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.component }}-image-${{ github.sha }}
-          path: ${{ runner.temp }}/image.tar
-          if-no-files-found: error
-          retention-days: 7
-
-  # ---------------------------------------------------------------------------------------------
-  # Secrets: Gitleaks on the commits this PR (or push) adds. Any finding blocks.
-  # Reviewed exceptions live in .gitleaks.toml. Full history is scanned weekly.
-  # ---------------------------------------------------------------------------------------------
-  secrets:
-    name: Secret scan (Gitleaks)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+  # Always runs, also for docs- and Terraform-only changes.
+  security:
+    name: Security
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+    uses: ./.github/workflows/_security.yml # zizmor: ignore[self-repository]
 
-      - name: Scan new commits
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          PUSH_AFTER: ${{ github.sha }}
-        run: |
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            range="$PR_BASE..$PR_HEAD"
-          elif [[ "$EVENT_NAME" == "push" && -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
-            range="$PUSH_BEFORE..$PUSH_AFTER"
-          else
-            range="$PUSH_AFTER"   # manual run or first push: everything reachable from this commit
-          fi
-          expected=$(git rev-list --count "$range")
-          echo "Scanning commit range $range ($expected commits)"
-          # git in the container must trust the mounted checkout (different owner), otherwise it
-          # refuses the repository and gitleaks reports success after scanning nothing. The
-          # exception is scoped to /repo and passed through git's environment-based config.
-          set +e
-          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" \
-            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
-            "$GITLEAKS_IMAGE" git /repo --config /repo/.gitleaks.toml --log-opts="$range" \
-            --redact --no-banner --no-color --verbose 2>&1 | tee "$RUNNER_TEMP/gitleaks.log"
-          status=${PIPESTATUS[0]}
-          set -e
-          if [[ "$status" -ne 0 ]]; then
-            echo "::error title=Secret detected::Gitleaks found a secret. Remove it, rotate it, and see docs/ci-cd/CI-ARCHITECTURE.md#12-investigating-failures"
-            exit "$status"
-          fi
-          # Guard against a silent pass: commits to scan but nothing scanned means the scan broke.
-          scanned=$(grep -oE '[0-9]+ commits scanned' "$RUNNER_TEMP/gitleaks.log" | grep -oE '^[0-9]+' || echo 0)
-          if (( expected > 0 && scanned == 0 )); then
-            echo "::error title=Secret scan did not run::Gitleaks scanned 0 of $expected commits"
-            exit 1
-          fi
-
-  # ---------------------------------------------------------------------------------------------
-  # Dependency review: blocks a PR that ADDS a dependency with a known HIGH/CRITICAL vulnerability.
-  # Existing dependencies are covered by the Trivy job and the weekly scan.
-  # ---------------------------------------------------------------------------------------------
-  dependency-review:
-    name: Dependency review
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
-        with:
-          fail-on-severity: high
-          show-patched-versions: true
-
-  # ---------------------------------------------------------------------------------------------
-  # Trivy: known vulnerabilities in pom.xml / package-lock.json and Dockerfile misconfigurations.
-  # Blocks on fixable HIGH/CRITICAL findings that are not in the reviewed, expiring baseline
-  # (.trivyignore.yaml). Lower severities are reported by the weekly scan instead.
-  #
-  # Maven dependencies are resolved by Maven into the cached local repository first, and Trivy
-  # reads them from there (--offline-scan). Letting Trivy fetch every transitive POM from Maven
-  # Central itself fails with HTTP 429 from shared runner IPs.
-  # ---------------------------------------------------------------------------------------------
-  trivy:
-    name: Vulnerability & config scan (Trivy)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      # Read-only: the backend job owns the Maven cache (see there).
-      - name: Restore Maven cache
-        id: maven-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.m2/repository
-            ~/.m2/wrapper
-          key: maven-${{ runner.os }}-${{ hashFiles('backend/pom.xml', 'backend/.mvn/wrapper/maven-wrapper.properties') }}
-          # After a pom.xml change, start from the previous cache: only new artifacts are downloaded.
-          # The setup-java-* key bootstraps the first run from the caches setup-java saved before;
-          # remove that line once maven-* entries exist (caches unused for 7 days expire anyway).
-          restore-keys: |
-            maven-${{ runner.os }}-
-            setup-java-${{ runner.os }}-x64-maven-
-
-      - name: Resolve Maven dependencies
-        run: .github/scripts/maven-resolve-with-retry.sh
-
-      - name: Scan repository
-        run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -v "$HOME/.m2/repository:/root/.m2/repository:ro" \
-            -w /repo "$TRIVY_IMAGE" \
-            fs --scanners vuln,misconfig --severity HIGH,CRITICAL --ignore-unfixed --offline-scan \
-            --ignorefile .trivyignore.yaml --exit-code 1 --no-progress --format table .
-
-  # ---------------------------------------------------------------------------------------------
-  # Workflow validation: actionlint (syntax, expressions, shellcheck) and zizmor (security).
-  # zizmor runs offline here so no token reaches the container; online audits run weekly.
-  # ---------------------------------------------------------------------------------------------
   workflows:
-    name: Workflow lint (actionlint + zizmor)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    name: Workflow lint
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: actionlint
-        run: docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo "$ACTIONLINT_IMAGE" -color
-
-      # actionlint checks the run: blocks; the standalone CI scripts get the same ShellCheck pass.
-      - name: shellcheck (.github/scripts)
-        run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo --entrypoint shellcheck "$ACTIONLINT_IMAGE"             .github/scripts/*.sh
-
-      - name: zizmor
-        run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo "$ZIZMOR_IMAGE" \
-            --offline --format=github .github/workflows
+    uses: ./.github/workflows/_workflow-lint.yml # zizmor: ignore[self-repository]
 
   # ---------------------------------------------------------------------------------------------
-  # The single required status check. Runs even when other jobs fail or are skipped.
+  # The single required status check. Runs even when other jobs fail or are skipped. A calling job
+  # succeeds only when every job of its workflow succeeded (or skipped on purpose, like Dependency
+  # review on a push).
   # ---------------------------------------------------------------------------------------------
   ci-required:
     name: ci-required
     if: ${{ always() }}
-    needs: [changes, backend, frontend, images, secrets, dependency-review, trivy, workflows]
+    needs: [changes, backend, frontend, images, security, workflows]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -523,7 +166,6 @@ jobs:
       - name: Evaluate required jobs
         env:
           NEEDS: ${{ toJSON(needs) }}
-          EVENT_NAME: ${{ github.event_name }}
           BACKEND_EXPECTED: ${{ needs.changes.outputs.backend }}
           FRONTEND_EXPECTED: ${{ needs.changes.outputs.frontend }}
           IMAGES_EXPECTED: ${{ needs.changes.outputs.images }}
@@ -532,11 +174,10 @@ jobs:
           # is not "success" (failure, cancelled, or an unexpected skip) fails this check.
           allowed_skip() {
             case "$1" in
-              backend)           [[ "$BACKEND_EXPECTED" != "true" ]] ;;
-              frontend)          [[ "$FRONTEND_EXPECTED" != "true" ]] ;;
-              images)            [[ "$IMAGES_EXPECTED" == "[]" ]] ;;
-              dependency-review) [[ "$EVENT_NAME" != "pull_request" ]] ;;
-              *)                 return 1 ;;
+              backend)  [[ "$BACKEND_EXPECTED" != "true" ]] ;;
+              frontend) [[ "$FRONTEND_EXPECTED" != "true" ]] ;;
+              images)   [[ "$IMAGES_EXPECTED" == "[]" ]] ;;
+              *)        return 1 ;;
             esac
           }
           failed=0
@@ -558,7 +199,7 @@ jobs:
 
   # ---------------------------------------------------------------------------------------------
   # Continuous delivery to staging: every push to main that passed every check is deployed with the
-  # exact images the images job built and tested in this run. Production is promoted manually
+  # exact images _images.yml built and tested in this run. Production is promoted manually
   # (Actions → Deploy → Run workflow), behind the "production" environment's approval.
   # Off until the AWS infrastructure exists: set the repository variable CD_STAGING_ENABLED=true.
   # ---------------------------------------------------------------------------------------------
@@ -569,12 +210,11 @@ jobs:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && vars.CD_STAGING_ENABLED == 'true' && needs.changes.outputs.images != '[]'
+    # deploy.yml's job needs all three.
     permissions:
       contents: read
       id-token: write
-    # zizmor's self-repository audit prefers GitHub's newer "$/..." form (July 2026), but actionlint
-    # (1.7.12, the latest release) predates it and can't parse it. "./" is still fully supported.
-    # Switch to "$/.github/workflows/deploy.yml" once actionlint understands it.
+      attestations: write
     uses: ./.github/workflows/deploy.yml # zizmor: ignore[self-repository]
     with:
       environment: staging
