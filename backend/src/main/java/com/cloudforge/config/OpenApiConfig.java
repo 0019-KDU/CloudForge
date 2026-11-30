@@ -27,7 +27,8 @@ class OpenApiConfig {
                         .version("v1")
                         .description("Cloud resource provisioning and governance. Errors are RFC 9457 problem "
                                 + "details with a stable `code`. Authenticate via POST /api/auth/login and send "
-                                + "the access token as `Authorization: Bearer <token>`."))
+                                + "the access token as `Authorization: Bearer <token>`. Repeated failed logins "
+                                + "return 429 TOO_MANY_ATTEMPTS with a `Retry-After` header."))
                 .components(new Components().addSecuritySchemes(BEARER, new SecurityScheme()
                         .type(SecurityScheme.Type.HTTP).scheme("bearer").bearerFormat("JWT")))
                 .addSecurityItem(new SecurityRequirement().addList(BEARER));
