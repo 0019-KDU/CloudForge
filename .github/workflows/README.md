@@ -52,7 +52,7 @@ Logic longer than a few lines lives here, so it can run locally and is checked b
 
 | Script | Used by | What it does |
 |---|---|---|
-| `maven-resolve-with-retry.sh` | `_security.yml`, `security-scheduled.yml` | `dependency:resolve` with waits for Maven Central rate limits |
+| `maven-resolve-with-retry.sh` | `_security.yml`, `security-scheduled.yml` | `./mvnw test-compile` (fills `~/.m2` for the offline Trivy scan) with waits for Maven Central rate limits |
 | `smoke-test-backend-image.sh`, `smoke-test-frontend-image.sh` | `_images.yml` | Run the image hardened (read-only, non-root, no capabilities) and check it answers |
 | `ecr-push-images.sh` | `deploy.yml` | Load the tested image tars, push them to ECR, record their digests |
 | `verify-image-provenance.sh` | `deploy.yml` | `gh attestation verify` both images; refuse images CI did not build |

@@ -208,7 +208,7 @@ On failure the script prints the container log. Both scripts also run locally (s
 Two implementation details that matter, both found while testing the jobs locally:
 
 - **Gitleaks can pass while scanning nothing.** The mounted checkout belongs to a different user than git inside the container, so git refuses it ("dubious ownership") and Gitleaks still exits 0. The jobs therefore pass a `safe.directory=/repo` exception through git's environment-based config, and a **guard fails the job if the range contains commits but Gitleaks reports scanning 0**.
-- **Trivy must not fetch Maven POMs itself.** Resolving `pom.xml` makes Trivy download every transitive POM from Maven Central, which answered `429 Too Many Requests`; shared runner IPs make that likely. The jobs first run `./mvnw dependency:resolve` into the cached local repository, mount it read-only into the container, and scan with `--offline-scan`. Maven itself can get the same 429 when the dependency cache misses (any `pom.xml` change) and several jobs download everything at once, so that step runs through `.github/scripts/maven-resolve-with-retry.sh`: 4 attempts, waiting 30, 60 and 120 s, each attempt keeping what the previous one downloaded.
+- **Trivy must not fetch Maven POMs itself.** Resolving `pom.xml` makes Trivy download every transitive POM from Maven Central, which answered `429 Too Many Requests`; shared runner IPs make that likely. The jobs first run `./mvnw test-compile` into the cached local repository (not `dependency:resolve`: its plugin is never in the cache the backend job saves, so it was downloaded on every run, got HTTP 429 and timed the job out), mount it read-only into the container, and scan with `--offline-scan`. Maven itself can get the same 429 when the dependency cache misses (any `pom.xml` change) and several jobs download everything at once, so that step runs through `.github/scripts/maven-resolve-with-retry.sh`: 4 attempts, waiting 30, 60 and 120 s, each attempt keeping what the previous one downloaded.
   Every `./mvnw` call in CI also gets longer per-request retries through `MAVEN_ARGS`
   (`aether.transport.http.retryHandler.count=6`, `interval=10000`: waits of 10 s, 20 s … 60 s). Maven Resolver
   retries 429 by default, but only 3 times within 30 s, which a rate-limit window outlasts.
@@ -393,7 +393,7 @@ cd frontend && npm ci && npm run typecheck && npm run lint && npm run test:run &
 docker run --rm -v "$PWD:/repo:ro" \
   -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
   ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --config /repo/.gitleaks.toml --redact
-(cd backend && ./mvnw -B -ntp dependency:resolve)
+(cd backend && ./mvnw -B -ntp test-compile)
 docker run --rm -v "$PWD:/repo:ro" -v "$HOME/.m2/repository:/root/.m2/repository:ro" -w /repo \
   ghcr.io/aquasecurity/trivy:0.76.1 fs --scanners vuln,misconfig --severity HIGH,CRITICAL \
   --ignore-unfixed --offline-scan --skip-dirs frontend/node_modules --skip-dirs backend/target \
