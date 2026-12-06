@@ -7,6 +7,10 @@
 #
 # AWS access is OIDC only: the job exchanges a GitHub token for short-lived credentials of the
 # environment's deploy role, which trusts only this repository's jobs in that GitHub environment.
+#
+# Supply chain: when staging pushes the tested images, it signs a SLSA build provenance attestation
+# for each image digest (actions/attest, Sigstore keyless). Every deployment, including production
+# and rollbacks, verifies that attestation first and refuses images CI did not build.
 
 name: Deploy
 
@@ -51,7 +55,8 @@ jobs:
       url: ${{ vars.APP_URL }}
     permissions:
       contents: read
-      id-token: write # OIDC token for AWS
+      id-token: write # OIDC token for AWS, and for the Sigstore signing certificate
+      attestations: write # create (staging push) and read (every deployment) build provenance
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,12 +79,31 @@ jobs:
           role-session-name: github-deploy-${{ github.run_id }}
           role-duration-seconds: 3600
 
+      # Build once: push the images CI built and tested, never rebuild them.
+      - name: Push tested images to ECR
+        if: inputs.push_images
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          ARTIFACT_DIR: ${{ runner.temp }}/images
+        run: .github/scripts/ecr-push-images.sh "$IMAGE_TAG" "$ARTIFACT_DIR"
+
+      - name: Sign build provenance
+        if: inputs.push_images
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/image-digests.txt
+
+      - name: Verify image provenance
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/verify-image-provenance.sh "$IMAGE_TAG"
+
       - name: Deploy
         env:
           ENVIRONMENT: ${{ inputs.environment }}
           IMAGE_TAG: ${{ inputs.image_tag }}
-          ARTIFACT_DIR: ${{ inputs.push_images && format('{0}/images', runner.temp) || '' }}
-        run: .github/scripts/ecs-deploy.sh "$ENVIRONMENT" "$IMAGE_TAG" "$ARTIFACT_DIR"
+        run: .github/scripts/ecs-deploy.sh "$ENVIRONMENT" "$IMAGE_TAG"
 
       # End to end through CloudFront: the SPA is served, and /api reaches a backend that enforces
       # authentication (401 without a token).

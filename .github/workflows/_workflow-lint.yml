@@ -1,0 +1,45 @@
+# Checks the CI/CD definitions themselves. Called by ci.yml only (never triggered on its own); its
+# result feeds the ci-required gate.
+#
+#   actionlint  workflow syntax and expressions, plus ShellCheck on every `run:` block
+#   shellcheck  the standalone scripts in .github/scripts/
+#   zizmor      workflow security (injection, permissions, pinning …), offline so no token reaches
+#               the container; online audits run weekly in security-scheduled.yml
+
+name: Workflow lint
+
+on:
+  workflow_call:
+
+permissions: {}
+
+env:
+  # Official images pinned by digest (docs/ci-cd/CI-ARCHITECTURE.md#6-action-and-image-pinning).
+  # ZIZMOR_IMAGE: keep in sync with security-scheduled.yml.
+  ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+  ZIZMOR_IMAGE: ghcr.io/zizmorcore/zizmor:1.32.0@sha256:3014cc8f68f663935f69b3c3e0e41f5ce102b268d97db13db0f62208747f860d
+
+jobs:
+  lint:
+    name: actionlint, shellcheck, zizmor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: actionlint
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo "$ACTIONLINT_IMAGE" -color
+
+      - name: shellcheck (.github/scripts)
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo --entrypoint shellcheck "$ACTIONLINT_IMAGE" \
+            .github/scripts/*.sh
+
+      - name: zizmor
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo "$ZIZMOR_IMAGE" \
+            --offline --format=github .github/workflows
