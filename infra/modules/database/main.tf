@@ -65,6 +65,9 @@ resource "aws_db_parameter_group" "this" {
   parameter {
     name  = "rds.force_ssl"
     value = "1"
+    # What RDS reports for this parameter; "immediate" (the default) would show a diff on every plan.
+    # The group is attached when the instance is created, so the setting is active from the start.
+    apply_method = "pending-reboot"
   }
 
   # Log statements slower than 1 s, to find slow queries without logging everything.

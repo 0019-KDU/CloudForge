@@ -77,7 +77,9 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates tzdata curl \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 cloudforge \
- && useradd --system --uid 10001 --gid cloudforge --no-create-home --shell /usr/sbin/nologin cloudforge
+ && useradd --system --uid 10001 --gid cloudforge --no-create-home --shell /usr/sbin/nologin cloudforge \
+ && chown cloudforge:cloudforge /tmp \
+ && chmod 1777 /tmp
 
 ENV JAVA_HOME=/opt/java/runtime
 ENV PATH="${JAVA_HOME}/bin:${PATH}"
@@ -104,6 +106,14 @@ ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75.0 -XX:InitialRAMPercentage=50.0 -
     SERVER_PORT=8080
 
 USER 10001:10001
+
+# The root filesystem is read-only in production, so /tmp (Tomcat work dir, java.io.tmpdir) is a
+# separate volume. On ECS Fargate an empty bind-mount volume is created root-owned 0755, which the
+# non-root app user cannot write to. Declaring VOLUME at the same path as the task definition's
+# containerPath makes Fargate seed the volume from this image directory, owner and mode included
+# (see the AWS "Fargate bind mounts" docs). Keep this the last change to /tmp: Docker discards
+# later build-step writes to a declared volume.
+VOLUME ["/tmp"]
 
 EXPOSE 8080
 

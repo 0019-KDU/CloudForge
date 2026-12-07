@@ -48,7 +48,9 @@ LABEL org.opencontainers.image.title="cloudforge-frontend" \
 # CI image scan (Trivy) fails the build on fixable HIGH/CRITICAL packages, so this keeps it green
 # between base-image updates.
 USER root
-RUN apk upgrade --no-cache
+RUN apk upgrade --no-cache \
+ && chown 101:101 /tmp \
+ && chmod 1777 /tmp
 
 # Config and site files belong to root and are read-only for the nginx user (uid 101) that runs
 # the server: a compromised worker can't rewrite the app it serves.
@@ -66,6 +68,12 @@ ENV CLOUDFORGE_BACKEND_URL=http://cloudforge-backend:8080 \
     NGINX_ENVSUBST_FILTER="^(CLOUDFORGE_|NGINX_LOCAL_RESOLVERS$)"
 
 USER 101
+
+# On ECS Fargate the /tmp volume (task definition containerPath /tmp) starts empty and root-owned
+# 0755, so the nginx user could not write to it. A VOLUME at the same path makes Fargate seed the
+# volume from this image directory, owner and mode included (AWS "Fargate bind mounts" docs).
+VOLUME ["/tmp"]
+
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \

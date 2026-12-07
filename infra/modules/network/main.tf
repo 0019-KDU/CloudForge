@@ -1,4 +1,4 @@
-# VPC across two availability zones.
+# VPC across up to three availability zones (all three in ap-south-1).
 #
 #   public subnets   - load balancer and the Fargate tasks (public IP for outbound calls only;
 #                      their security groups accept traffic from the load balancer and nothing else)
@@ -12,7 +12,10 @@ data "aws_availability_zones" "available" {
 }
 
 locals {
-  azs = slice(data.aws_availability_zones.available.names, 0, 2)
+  # Up to three AZs. Not just two: RDS sometimes has no capacity for an instance class in some AZs
+  # (seen in ap-south-1: db.t4g.micro with gp3 only in ap-south-1c), and a subnet in every AZ lets
+  # it place the database wherever capacity exists. Subnets are free; existing ones keep their index.
+  azs = slice(data.aws_availability_zones.available.names, 0, min(3, length(data.aws_availability_zones.available.names)))
 }
 
 resource "aws_vpc" "this" {
