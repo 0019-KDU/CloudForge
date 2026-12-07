@@ -4,5 +4,6 @@ output "repository_urls" {
 }
 
 output "github_oidc_provider_arn" {
-  value = aws_iam_openid_connect_provider.github.arn
+  description = "The account's GitHub Actions OIDC provider (created here, or the existing one that is only read)."
+  value       = data.aws_iam_openid_connect_provider.github.arn
 }

@@ -1,0 +1,5 @@
+# Copy to terraform.tfvars (not committed); Terraform loads it automatically.
+
+# false when the AWS account already has a GitHub OIDC provider (check with
+# `aws iam list-open-id-connect-providers`). CloudForge then reuses it read-only.
+create_github_oidc_provider = false

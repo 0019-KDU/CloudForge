@@ -80,7 +80,26 @@ resource "aws_ecr_lifecycle_policy" "this" {
   })
 }
 
+# An AWS account can have only one OIDC provider per URL, and other projects in the account may
+# already use it. Never import a provider another project depends on: destroying this stack would
+# then delete it and break their pipelines. With create_github_oidc_provider = false, CloudForge only
+# reads the existing provider; its deploy roles (modules/github-deploy-role) are CloudForge's own.
 resource "aws_iam_openid_connect_provider" "github" {
+  count = var.create_github_oidc_provider ? 1 : 0
+
   url            = "https://token.actions.githubusercontent.com"
   client_id_list = ["sts.amazonaws.com"]
+}
+
+data "aws_iam_openid_connect_provider" "github" {
+  url = "https://token.actions.githubusercontent.com"
+
+  depends_on = [aws_iam_openid_connect_provider.github]
+
+  lifecycle {
+    postcondition {
+      condition     = contains(self.client_id_list, "sts.amazonaws.com")
+      error_message = "The account's GitHub OIDC provider must list the audience sts.amazonaws.com (used by aws-actions/configure-aws-credentials). Add it to the existing provider; don't create a second one."
+    }
+  }
 }

@@ -26,7 +26,12 @@ locals {
   hardened_container = {
     readonlyRootFilesystem = true
     mountPoints            = [{ sourceVolume = local.tmp_volume, containerPath = "/tmp", readOnly = false }]
-    linuxParameters        = { capabilities = { drop = ["ALL"] }, initProcessEnabled = true }
+    linuxParameters        = { capabilities = { add = [], drop = ["ALL"] }, initProcessEnabled = true }
+    # Defaults ECS stores anyway. Written out so the definition Terraform sends equals what ECS
+    # returns; otherwise every plan shows a diff and replaces the task definition.
+    environment    = []
+    systemControls = []
+    volumesFrom    = []
   }
 }
 
@@ -88,7 +93,7 @@ resource "aws_ecs_task_definition" "backend" {
     image     = "${var.backend_repository_url}:${var.image_tag}"
     essential = true
 
-    portMappings = [{ containerPort = local.container_port, protocol = "tcp" }]
+    portMappings = [{ containerPort = local.container_port, hostPort = local.container_port, protocol = "tcp" }]
 
     environment = concat(
       [
@@ -229,7 +234,7 @@ resource "aws_ecs_task_definition" "frontend" {
     image     = "${var.frontend_repository_url}:${var.image_tag}"
     essential = true
 
-    portMappings = [{ containerPort = local.container_port, protocol = "tcp" }]
+    portMappings = [{ containerPort = local.container_port, hostPort = local.container_port, protocol = "tcp" }]
 
     # /api never reaches NGINX here: the load balancer routes it to the backend directly.
     healthCheck = {
